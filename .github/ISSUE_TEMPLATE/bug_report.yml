@@ -1,0 +1,30 @@
+name: Bug report
+description: Something does not work as the README says.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: OS, app version and Claude CLI version
+      placeholder: Windows 11 24H2, app 0.x.y, claude 2.x
+    validations:
+      required: true
+  - type: textarea
+    id: usage
+    attributes:
+      label: Output of claude -p "/usage"
+      description: Paste it if the reset time or usage looks wrong. Remove anything private.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: app.log
+      description: The relevant lines (see "Data files" in the README).
+      render: text

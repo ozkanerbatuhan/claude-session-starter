@@ -1,5 +1,10 @@
 # Claude Timer Reset
 
+[![CI](https://github.com/ozkanerbatuhan/claude-session-starter/actions/workflows/ci.yml/badge.svg)](https://github.com/ozkanerbatuhan/claude-session-starter/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform: Windows | macOS](https://img.shields.io/badge/platform-windows%20%7C%20macos-lightgrey.svg)
+[![Good first issues](https://img.shields.io/github/issues/ozkanerbatuhan/claude-session-starter/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/ozkanerbatuhan/claude-session-starter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+
 A tiny native desktop app that tracks your Claude CLI session usage and automatically starts a fresh session the moment your limit resets — so a new 5-hour window is always ticking when you sit down to work.
 
 ![Screenshot](screenshot.png)
@@ -89,6 +94,13 @@ src/
 
 The UI and the scheduler run on separate threads and talk over `mpsc` channels — the UI never blocks on a CLI call.
 
+## Contributing
+
+Issues and pull requests are welcome, including ones written with AI tools. See
+[CONTRIBUTING.md](CONTRIBUTING.md); coding agents, read [AGENTS.md](AGENTS.md) first. Small tasks
+are labelled
+[good first issue](https://github.com/ozkanerbatuhan/claude-session-starter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
