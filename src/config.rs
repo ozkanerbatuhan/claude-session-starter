@@ -44,8 +44,14 @@ fn default_message() -> String {
 
 impl Default for Config {
     fn default() -> Self {
+        Self::defaults_with_path(detect_claude_path())
+    }
+}
+
+impl Config {
+    fn defaults_with_path(claude_path: String) -> Self {
         Self {
-            claude_path: detect_claude_path(),
+            claude_path,
             default_model: default_model(),
             check_interval_minutes: default_check_interval(),
             cooldown_seconds: default_cooldown(),
@@ -53,13 +59,15 @@ impl Default for Config {
             auto_start: true,
         }
     }
-}
 
-impl Config {
     pub fn load(path: &Path) -> Self {
+        Self::load_with_default(path, Self::default)
+    }
+
+    fn load_with_default(path: &Path, fallback: impl FnOnce() -> Self) -> Self {
         match fs::read_to_string(path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| fallback()),
+            Err(_) => fallback(),
         }
     }
 
@@ -196,4 +204,66 @@ fn find_in_login_shell(binary: &str) -> Option<String> {
 #[cfg(not(windows))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fallback() -> Config {
+        Config::defaults_with_path("fixture-claude".into())
+    }
+
+    #[test]
+    fn missing_config_uses_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = Config::load_with_default(&dir.path().join("config.json"), fallback);
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(fallback()).unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_json_uses_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, "{ invalid").unwrap();
+        let loaded = Config::load_with_default(&path, fallback);
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(fallback()).unwrap()
+        );
+    }
+
+    #[test]
+    fn saved_config_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let saved = Config {
+            auto_start: false,
+            cooldown_seconds: 15,
+            ..fallback()
+        };
+        saved.save(&path);
+        let loaded = Config::load_with_default(&path, || panic!("saved config should load"));
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(saved).unwrap()
+        );
+    }
+
+    #[test]
+    fn config_ignores_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut fixture = serde_json::to_value(fallback()).unwrap();
+        fixture["future_setting"] = serde_json::json!(true);
+        fs::write(&path, fixture.to_string()).unwrap();
+        let loaded = Config::load_with_default(&path, || panic!("unknown keys should be ignored"));
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap(),
+            serde_json::to_value(fallback()).unwrap()
+        );
+    }
 }
