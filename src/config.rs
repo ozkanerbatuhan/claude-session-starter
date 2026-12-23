@@ -39,7 +39,7 @@ fn default_cooldown() -> u32 {
     60
 }
 fn default_message() -> String {
-    "bu bir test mesajıdır".into()
+    "this is a test message".into()
 }
 
 impl Default for Config {

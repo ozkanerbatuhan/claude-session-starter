@@ -42,7 +42,7 @@ impl ClaudeRunner {
 
         let output = cmd
             .output()
-            .map_err(|e| format!("Claude çalıştırılamadı: {}\nPath: {}", e, self.claude_path))?;
+            .map_err(|e| format!("Could not run Claude: {}\nPath: {}", e, self.claude_path))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
 

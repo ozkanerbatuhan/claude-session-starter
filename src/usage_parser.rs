@@ -75,7 +75,7 @@ pub fn classify_cli_error(output: &str) -> Option<String> {
         || lower.contains("unauthorized")
         || lower.contains("please log in")
     {
-        return Some("Claude oturumu düştü — terminalde `claude` açıp `/login` yap".into());
+        return Some("Claude login expired: run `claude` in a terminal, then `/login`".into());
     }
 
     // Model selection / config problems
@@ -84,7 +84,7 @@ pub fn classify_cli_error(output: &str) -> Option<String> {
         || lower.contains("invalid model")
         || lower.contains("unknown model")
     {
-        return Some("Seçili model hatalı — ayarlardan modeli düzelt".into());
+        return Some("The selected model is not valid: change it in the settings".into());
     }
 
     // Rate limit / overload
@@ -93,9 +93,7 @@ pub fn classify_cli_error(output: &str) -> Option<String> {
         || lower.contains("too many requests")
         || lower.contains("429")
     {
-        return Some(
-            "Claude şu an meşgul (rate limit) — sonraki kontrolde tekrar denenecek".into(),
-        );
+        return Some("Claude is busy (rate limit): trying again at the next check".into());
     }
 
     // Network / connectivity
@@ -105,7 +103,7 @@ pub fn classify_cli_error(output: &str) -> Option<String> {
         || lower.contains("timed out")
         || lower.contains("no such host")
     {
-        return Some("Ağ hatası — internet bağlantısını kontrol et".into());
+        return Some("Network error: check the internet connection".into());
     }
 
     None
@@ -225,7 +223,7 @@ What's contributing to your limits"#;
     #[test]
     fn test_classify_login_error() {
         let out = "Login expired · Please run /login";
-        assert!(classify_cli_error(out).unwrap().contains("oturum"));
+        assert!(classify_cli_error(out).unwrap().contains("login expired"));
     }
 
     #[test]
