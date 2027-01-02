@@ -7,6 +7,7 @@
 //! ```
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono_tz::Tz;
 use regex::Regex;
 
 #[derive(Debug, Clone)]
@@ -28,8 +29,9 @@ pub fn parse_usage(output: &str) -> Option<UsageInfo> {
     // "Current session: 100% used · resets Aug 11 at 11:20pm (..."
     // The · is a middle-dot; use .*? to be flexible
     // Minutes are omitted for on-the-hour resets: "5pm" instead of "5:00pm"
+    // The time zone in parentheses is the CLI's, which can differ from the PC's
     let reset_re = Regex::new(
-        r"Current session:\s+\d+%\s+used\s+.*?resets\s+(\w+)\s+(\d+)(?:,|\s+at)\s*(\d+)(?::(\d+))?(am|pm)",
+        r"Current session:\s+\d+%\s+used\s+.*?resets\s+(\w+)\s+(\d+)(?:,|\s+at)\s*(\d+)(?::(\d+))?(am|pm)(?:\s*\(([^)]+)\))?",
     )
     .ok()?;
 
@@ -39,7 +41,14 @@ pub fn parse_usage(output: &str) -> Option<UsageInfo> {
         let hour: u32 = caps.get(3)?.as_str().parse().ok()?;
         let minute: u32 = caps.get(4).map_or(Some(0), |m| m.as_str().parse().ok())?;
         let ampm = caps.get(5)?.as_str();
-        build_datetime(month_str, day, hour, minute, ampm)
+        // Without a zone name, or with one we do not know, assume the PC's zone
+        match caps
+            .get(6)
+            .and_then(|m| m.as_str().trim().parse::<Tz>().ok())
+        {
+            Some(zone) => build_datetime(&zone, month_str, day, hour, minute, ampm),
+            None => build_datetime(&Local, month_str, day, hour, minute, ampm),
+        }
     });
 
     // Week percent (optional)
@@ -109,15 +118,16 @@ pub fn classify_cli_error(output: &str) -> Option<String> {
     None
 }
 
-/// Convert parsed components into a `DateTime<Local>`.
-fn build_datetime(
+/// Convert parsed components, a wall-clock time in `zone`, into a `DateTime<Local>`.
+fn build_datetime<Z: TimeZone>(
+    zone: &Z,
     month_str: &str,
     day: u32,
     hour12: u32,
     minute: u32,
     ampm: &str,
 ) -> Option<DateTime<Local>> {
-    let now = Local::now();
+    let now = Local::now().with_timezone(zone);
     let year = now.year();
 
     let month = match month_str.to_lowercase().as_str() {
@@ -149,21 +159,60 @@ fn build_datetime(
     let time = NaiveTime::from_hms_opt(hour24, minute, 0)?;
     let naive = NaiveDateTime::new(date, time);
 
-    let result = Local.from_local_datetime(&naive).single()?;
+    let result = zone.from_local_datetime(&naive).single()?;
 
     // Handle year rollover (Dec → Jan)
-    if result < now - chrono::Duration::days(180) {
+    let result = if result < now - chrono::Duration::days(180) {
         let date_next = NaiveDate::from_ymd_opt(year + 1, month, day)?;
         let naive_next = NaiveDateTime::new(date_next, time);
-        Local.from_local_datetime(&naive_next).single()
+        zone.from_local_datetime(&naive_next).single()?
     } else {
-        Some(result)
-    }
+        result
+    };
+    Some(result.with_timezone(&Local))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Timelike, Utc};
+
+    fn time_in(zone: &str, time: DateTime<Local>) -> String {
+        let zone: Tz = zone.parse().unwrap();
+        time.with_timezone(&zone).format("%H:%M").to_string()
+    }
+
+    fn reset_of(clause: &str) -> DateTime<Local> {
+        let output = format!("Current session: 68% used · resets {clause}");
+        parse_usage(&output).unwrap().reset_time.unwrap()
+    }
+
+    #[test]
+    fn test_reset_uses_the_printed_time_zone() {
+        // Three zones, so at least two differ from the zone of the test machine
+        for (zone, utc_hour) in [
+            ("Asia/Tokyo", 3),
+            ("America/Los_Angeles", 19),
+            ("Europe/Istanbul", 9),
+        ] {
+            let reset = reset_of(&format!("Jul 11, 12:30pm ({zone})")).with_timezone(&Utc);
+            assert_eq!((reset.hour(), reset.minute()), (utc_hour, 30), "{zone}");
+        }
+    }
+
+    #[test]
+    fn test_printed_zone_follows_daylight_saving_time() {
+        let hour = |clause| reset_of(clause).with_timezone(&Utc).hour();
+        assert_eq!(hour("Jan 11 at 12pm (America/New_York)"), 17);
+        assert_eq!(hour("Jul 11 at 12pm (America/New_York)"), 16);
+    }
+
+    #[test]
+    fn test_missing_or_unknown_zone_means_local_time() {
+        for clause in ["Jul 11, 5pm", "Jul 11, 5pm (Mars/Olympus)"] {
+            assert_eq!(reset_of(clause).format("%H:%M").to_string(), "17:00");
+        }
+    }
 
     #[test]
     fn test_parse_usage_output() {
@@ -186,7 +235,7 @@ Current week (Fable): 22% used · resets Jul 11, 4pm (Europe/Istanbul)"#;
         let info = parse_usage(output).expect("Should parse minute-less time");
         assert_eq!(info.session_percent, 22);
         let reset = info.reset_time.expect("Should have reset time");
-        assert_eq!(reset.format("%H:%M").to_string(), "17:00");
+        assert_eq!(time_in("Europe/Istanbul", reset), "17:00");
     }
 
     #[test]
@@ -199,7 +248,7 @@ Current week (all models): 32% used · resets Aug 16 at 1pm (Europe/Istanbul)"#;
         let info = parse_usage(output).expect("Should parse at-style reset");
         assert_eq!(info.session_percent, 100);
         let reset = info.reset_time.expect("Should have reset time");
-        assert_eq!(reset.format("%H:%M").to_string(), "23:20");
+        assert_eq!(time_in("Europe/Istanbul", reset), "23:20");
         assert_eq!(info.week_percent, Some(32));
     }
 
