@@ -82,6 +82,63 @@ impl Scheduler {
     }
 }
 
+// ── Decisions (no I/O, so they can be tested) ────────────────────────────────
+
+/// How long a timer may be overdue and still fire. A reset can pass between two
+/// checks; anything older is a stale or misread time.
+const PAST_TOLERANCE_MINUTES: i64 = 5;
+
+/// Shortest time between two automatic messages, whatever `/usage` says.
+const MIN_MESSAGE_GAP: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    /// Send the message at this time
+    SetTimer(DateTime<Local>),
+    /// The reset is over for longer than the tolerance: wait for the next check
+    StaleReset,
+    /// No session is open: start one now
+    StartNow,
+    /// A session is open but its reset time is unknown: wait for the next check
+    UnknownReset,
+}
+
+/// What to do with the result of a `/usage` check.
+fn decide(
+    reset: Option<DateTime<Local>>,
+    session_percent: u32,
+    cooldown: chrono::Duration,
+    now: DateTime<Local>,
+) -> Decision {
+    match reset {
+        // A reset clause on the session line means a session is active — schedule
+        // for it, whatever the window length (session windows have been observed
+        // at 5h and ~8h; don't assume one). The 24h cap guards against /usage
+        // reporting the *weekly* reset on the session line, seen on older CLI
+        // versions when no session was active.
+        Some(reset) if reset - now <= chrono::Duration::hours(24) => {
+            // Compare the timer, not the reset: with a long cooldown the timer
+            // can still be ahead when the reset is already over.
+            let target = reset + cooldown;
+            if now - target > chrono::Duration::minutes(PAST_TOLERANCE_MINUTES) {
+                Decision::StaleReset
+            } else {
+                Decision::SetTimer(target)
+            }
+        }
+        // No reset clause at all can mean either a fresh window (0%) or a CLI
+        // output format we do not understand yet. Only auto-start on 0%;
+        // otherwise wait for a future check instead of spamming prompts.
+        _ if session_percent > 0 => Decision::UnknownReset,
+        _ => Decision::StartNow,
+    }
+}
+
+/// Second guard, independent of the parser: may another message go out now?
+fn message_allowed(last_message: Option<Instant>, now: Instant) -> bool {
+    last_message.is_none_or(|last| now.saturating_duration_since(last) >= MIN_MESSAGE_GAP)
+}
+
 // ── Background loop ──────────────────────────────────────────────────────────
 
 fn scheduler_loop(
@@ -97,6 +154,7 @@ fn scheduler_loop(
     let mut force_check = false;
     let mut next_check = Instant::now();
     let mut timer_target: Option<DateTime<Local>> = None;
+    let mut last_message: Option<Instant> = None;
 
     loop {
         // ── Drain pending commands ──
@@ -149,69 +207,72 @@ fn scheduler_loop(
                     Ok(output) => {
                         if let Some(info) = usage_parser::parse_usage(&output) {
                             let now = Local::now();
-                            match info.reset_time {
-                                // A reset clause on the session line means a session is
-                                // active — schedule for it, whatever the window length
-                                // (session windows have been observed at 5h and ~8h; don't
-                                // assume one). The 24h cap guards against /usage reporting
-                                // the *weekly* reset on the session line, seen on older
-                                // CLI versions when no session was active.
-                                Some(reset) if reset - now <= chrono::Duration::hours(24) => {
-                                    let target =
-                                        reset + chrono::Duration::seconds(cooldown_seconds as i64);
-                                    timer_target = Some(target);
+                            let reset = info.reset_time;
+                            let cooldown = chrono::Duration::seconds(cooldown_seconds as i64);
+                            let decision = decide(reset, info.session_percent, cooldown, now);
+                            emit(&tx, Event::UsageChecked(info));
 
-                                    emit(&tx, Event::UsageChecked(info));
+                            match decision {
+                                Decision::SetTimer(target) => {
+                                    timer_target = Some(target);
                                     emit(&tx, Event::TimerSet(target));
                                     emit(
                                         &tx,
                                         Event::Log(format!(
                                             "⏰ Reset: {} → Timer: {}",
-                                            reset.format("%H:%M"),
+                                            (target - cooldown).format("%H:%M"),
                                             target.format("%H:%M:%S")
                                         )),
                                     );
                                 }
-                                // No reset clause at all can mean either a fresh
-                                // window (0%) or a CLI output format we do not
-                                // understand yet. Only auto-start on 0%; otherwise
-                                // wait for a future check instead of spamming prompts.
-                                _ => {
-                                    let has_usage = info.session_percent > 0;
-                                    emit(&tx, Event::UsageChecked(info));
-                                    if active && has_usage {
-                                        timer_target = None;
-                                        emit(&tx, Event::TimerCleared);
-                                        emit(
-                                            &tx,
-                                            Event::Log(
-                                                "⚠ Reset time not found — waiting for the next check"
-                                                    .into(),
-                                            ),
-                                        );
-                                        crate::logger::log(&format!(
-                                            "RAW /usage output without reset time:\n{}",
-                                            output
-                                        ));
-                                    } else if active {
-                                        emit(
-                                            &tx,
-                                            Event::Log(
-                                                "💤 No active session — starting one now".into(),
-                                            ),
-                                        );
-                                        // Fires in the timer check below
-                                        timer_target = Some(now);
-                                        emit(&tx, Event::TimerSet(now));
-                                    } else {
-                                        emit(
-                                            &tx,
-                                            Event::Log(
-                                                "💤 No active session (press Start to open one)"
-                                                    .into(),
-                                            ),
-                                        );
-                                    }
+                                Decision::StaleReset => {
+                                    timer_target = None;
+                                    emit(&tx, Event::TimerCleared);
+                                    emit(
+                                        &tx,
+                                        Event::Log(
+                                            "⚠ Reset time is in the past — waiting for the next check"
+                                                .into(),
+                                        ),
+                                    );
+                                    crate::logger::log(&format!(
+                                        "RAW /usage output with a past reset time:\n{}",
+                                        output
+                                    ));
+                                }
+                                Decision::UnknownReset if active => {
+                                    timer_target = None;
+                                    emit(&tx, Event::TimerCleared);
+                                    emit(
+                                        &tx,
+                                        Event::Log(
+                                            "⚠ Reset time not found — waiting for the next check"
+                                                .into(),
+                                        ),
+                                    );
+                                    crate::logger::log(&format!(
+                                        "RAW /usage output without reset time:\n{}",
+                                        output
+                                    ));
+                                }
+                                Decision::StartNow if active => {
+                                    emit(
+                                        &tx,
+                                        Event::Log(
+                                            "💤 No active session — starting one now".into(),
+                                        ),
+                                    );
+                                    // Fires in the timer check below
+                                    timer_target = Some(now);
+                                    emit(&tx, Event::TimerSet(now));
+                                }
+                                Decision::UnknownReset | Decision::StartNow => {
+                                    emit(
+                                        &tx,
+                                        Event::Log(
+                                            "💤 No active session (press Start to open one)".into(),
+                                        ),
+                                    );
                                 }
                             }
                         } else {
@@ -239,8 +300,20 @@ fn scheduler_loop(
 
             // ── Timer check (only fires in autonomous mode) ──
             if let Some(target) = timer_target.filter(|_| active) {
-                if Local::now() >= target {
+                if Local::now() >= target && !message_allowed(last_message, Instant::now()) {
                     timer_target = None;
+                    emit(&tx, Event::TimerCleared);
+                    emit(
+                        &tx,
+                        Event::Log(format!(
+                            "⚠ Message skipped: the last one was sent less than {} minutes ago",
+                            MIN_MESSAGE_GAP.as_secs() / 60
+                        )),
+                    );
+                } else if Local::now() >= target {
+                    timer_target = None;
+                    // Counts failed attempts too: they may have reached the service
+                    last_message = Some(Instant::now());
                     emit(
                         &tx,
                         Event::Log("🤖 Session reset! Sending message...".into()),
@@ -285,4 +358,88 @@ fn emit(tx: &mpsc::Sender<Event>, ev: Event) {
     };
     crate::logger::log(&line);
     let _ = tx.send(ev);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration as Span, TimeZone};
+
+    fn now() -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 7, 11, 12, 0, 0).unwrap()
+    }
+
+    fn decide_at(offset: Span, percent: u32, cooldown: Span) -> Decision {
+        decide(Some(now() + offset), percent, cooldown, now())
+    }
+
+    #[test]
+    fn future_reset_sets_the_timer_after_the_cooldown() {
+        let cooldown = Span::seconds(30);
+        assert_eq!(
+            decide_at(Span::hours(3), 68, cooldown),
+            Decision::SetTimer(now() + Span::hours(3) + cooldown)
+        );
+    }
+
+    #[test]
+    fn reset_that_just_passed_still_fires() {
+        let reset = now() - Span::minutes(2);
+        assert_eq!(
+            decide(Some(reset), 68, Span::zero(), now()),
+            Decision::SetTimer(reset)
+        );
+    }
+
+    #[test]
+    fn reset_long_past_never_sets_a_timer() {
+        for (age, percent) in [
+            (Span::minutes(6), 68),
+            (Span::hours(3), 68),
+            (Span::hours(3), 0),
+        ] {
+            assert_eq!(
+                decide_at(-age, percent, Span::zero()),
+                Decision::StaleReset,
+                "{age}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_cooldown_is_not_mistaken_for_a_stale_reset() {
+        let (reset, cooldown) = (now() - Span::minutes(6), Span::minutes(10));
+        assert_eq!(
+            decide(Some(reset), 68, cooldown, now()),
+            Decision::SetTimer(reset + cooldown)
+        );
+    }
+
+    #[test]
+    fn reset_more_than_a_day_ahead_is_not_the_session_reset() {
+        let ahead = Span::hours(25);
+        assert_eq!(decide_at(ahead, 0, Span::zero()), Decision::StartNow);
+        assert_eq!(decide_at(ahead, 40, Span::zero()), Decision::UnknownReset);
+    }
+
+    #[test]
+    fn missing_reset_starts_a_session_only_at_zero_percent() {
+        assert_eq!(decide(None, 0, Span::zero(), now()), Decision::StartNow);
+        assert_eq!(
+            decide(None, 22, Span::zero(), now()),
+            Decision::UnknownReset
+        );
+    }
+
+    #[test]
+    fn two_messages_are_at_least_the_minimum_gap_apart() {
+        let first = Instant::now();
+        assert!(message_allowed(None, first));
+        assert!(!message_allowed(Some(first), first));
+        assert!(!message_allowed(
+            Some(first),
+            first + MIN_MESSAGE_GAP - Duration::from_secs(1)
+        ));
+        assert!(message_allowed(Some(first), first + MIN_MESSAGE_GAP));
+    }
 }
